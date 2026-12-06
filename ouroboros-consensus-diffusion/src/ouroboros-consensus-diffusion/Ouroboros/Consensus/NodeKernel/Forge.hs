@@ -478,7 +478,7 @@ prepareForging forgeEventTracer cfg btime chainDB leiosDb mempool blockForging g
       Just closure ->
         applyEndorserBlock lcfg (LedgerDB.roforkerReadTables forker) closure (ledgerState unticked) >>= \case
           Left _ -> pure Nothing
-          Right withClosure ->
+          Right (withClosure, _totals) ->
             let ticked = applyChainTick OmitLedgerEvents lcfg s (forgetLedgerTables withClosure)
              in -- A certifying block carries no transactions of its own.
                 pure $ Just $ emptyPreparedTxs lcfg s Measure.zero (prependDiffs withClosure ticked)
