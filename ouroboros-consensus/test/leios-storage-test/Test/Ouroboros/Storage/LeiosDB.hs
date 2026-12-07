@@ -304,6 +304,13 @@ mkTestGroups impl =
           withFreshDb impl test_truncateImmutable
       ]
   , testGroup
+      "Repro F2 uncertified EB after promotion"
+      [ testCase "an uncertified EB stays readable until its volatile row is collected" $
+          withFreshDb impl test_uncertifiedReadableUntilCollected
+      , testCase "control: the volatile row of an uncertified EB survives a promotion past it" $
+          withFreshDb impl test_uncertifiedRowSurvivesPromotion
+      ]
+  , testGroup
       "lookupEbClosure"
       [ testProperty "complete EB returns its txs" $ prop_completedEbComplete impl
       , testProperty "an EB with txs missing returns Nothing" $ prop_completedEbPartialTxs impl
@@ -922,6 +929,42 @@ test_gcCollectsManyPoints volDbPath _immDbPath db = withRW db $ \con -> do
   collectBefore db (fromIntegral n)
   ebRows volDbPath >>= (@?= 1)
   rwLookupEbBody con (mkTestPoint (fromIntegral n) 1) >>= (@?= Just (serialiseEndorserBlock eb))
+
+-- | F2: an EB written whole at slot 5 and never certified. The promoted slot
+-- passes it with nothing copied, as 'copyToImmutableDB' does for blocks that
+-- certify nothing, and its volatile row stays until the next collection. Its
+-- body and txs should stay readable until then. At a030e37fe the reads go to
+-- the immutable partition only, which never held it: 'Nothing' and no txs.
+test_uncertifiedReadableUntilCollected :: LeiosDbHandle IO -> IO ()
+test_uncertifiedReadableUntilCollected db = withRW db $ \con -> do
+  let eb = mkTestEb 2
+      point = mkTestPoint 5 1
+  writeWholeEb con [point] eb
+  rwLookupEbBody con point >>= (@?= Just (serialiseEndorserBlock eb))
+  leiosDbPromoteToImmutable db 6 []
+  body <- rwLookupEbBody con point
+  txs <- rwBatchRetrieveTxs con point [0, 1]
+  assertBool
+    ( "after the promoted slot passed the EB with its volatile row still there, the body read back: "
+        <> show (isJust body)
+        <> ", and the offsets of the txs read back: "
+        <> show (Map.keys txs)
+    )
+    (body == Just (serialiseEndorserBlock eb) && txs == Map.fromList (allTxsFor eb))
+  garbageCollect db
+  rwLookupEbBody con point >>= (@?= Nothing)
+
+-- | F2 control: the volatile row 'test_uncertifiedReadableUntilCollected'
+-- cannot read is still there: once a truncation moves the promoted slot back
+-- to slot 5, the body reads again.
+test_uncertifiedRowSurvivesPromotion :: LeiosDbHandle IO -> IO ()
+test_uncertifiedRowSurvivesPromotion db = withRW db $ \con -> do
+  let eb = mkTestEb 2
+      point = mkTestPoint 5 1
+  writeWholeEb con [point] eb
+  leiosDbPromoteToImmutable db 6 []
+  leiosDbTruncateImmutable db 5
+  rwLookupEbBody con point >>= (@?= Just (serialiseEndorserBlock eb))
 
 test_gcKeepsPromotedEb :: LeiosDbHandle IO -> IO ()
 test_gcKeepsPromotedEb db = withRW db $ \con -> do

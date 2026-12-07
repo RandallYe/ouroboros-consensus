@@ -29,11 +29,13 @@ import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Exception (try)
 import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, forever)
-import Control.Monad.Class.MonadAsync (link, wait, withAsync)
+import Control.Monad.Class.MonadAsync (async, cancel, link, wait, waitCatch, withAsync)
+import Control.Monad.IOSim (IOSim, runSimOrThrow)
 import Control.Tracer (mkTracer, nullTracer)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL8
 import qualified Data.ByteString.Short as SBS
+import Data.Either (isLeft)
 import Data.Foldable (toList)
 import qualified Data.IntMap.NonEmpty as NEIntMap
 import qualified Data.IntSet.NonEmpty as NEIntSet
@@ -143,6 +145,7 @@ import System.Random (mkStdGen)
 import qualified System.Timeout as Timeout
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase, (@?=))
+import Test.Util.Orphans.IOLike ()
 
 tests :: TestTree
 tests =
@@ -182,6 +185,17 @@ tests =
     , testCase
         "the client takes a body of the right hash but not the offered size, emits its acquisition, and then disconnects the peer"
         test_wrongOfferedSize
+    , testGroup
+        "Repro F10 CertRB declared size"
+        [ testCase
+            "the client keeps a peer that serves the right body for a CertRB offer that declared size zero"
+            $ test_certRbDeclaredSize (const 0)
+        , testCase
+            "the client keeps a peer that serves the right body for a CertRB offer that declared one byte more"
+            $ test_certRbDeclaredSize (+ 1)
+        , testCase "control: the client takes the right body for a CertRB offer that declared its size" $
+            test_certRbDeclaredSize id
+        ]
     , testCase
         "the client disconnects a peer whose body is bigger than its point allows, without writing it, even if the peer also misreported its size"
         test_bodyTooBig
@@ -204,6 +218,12 @@ tests =
         test_overlappingReplies
     , testCase "the client counts a body that arrives once its point holds it as redundant" $
         test_replyAfterSettle
+    , testGroup
+        "Repro F1 cancelled settle"
+        [ testCase
+            "the client emits a body's and its closure's acquisitions once, though the settle that emitted them was cancelled and another peer's reply arrives after"
+            test_cancelledDuringSettle
+        ]
     , testCase
         "of two replies with a closure's transactions whose writes overlap, the client counts the bytes as needed only for the one that settles first"
         test_overlappingTxsReplies
@@ -257,23 +277,26 @@ electee :: KeyHash BlockIssuer
 electee = KeyHash (UnsafeHash (SBS.pack (replicate 28 0)))
 
 -- | A client context over an in-memory LeiosDB and fresh state that is
--- fetching the 'fixture', with its notifications collected, newest first.
-newContext :: IO (LeiosFetchClientContext IO Int, StrictTVar IO [Acquired])
+-- fetching the 'fixture', with its notifications collected, newest first. In
+-- any 'IOLike.IOLike' monad: IO, or IOSim where a test needs its schedule.
+newContext :: IOLike.IOLike m => m (LeiosFetchClientContext m Int, StrictTVar m [Acquired])
 newContext = newContextHolding (pure ())
 
 -- | 'newContext', whose body writes are not done until this returns.
-newContextHolding :: IO () -> IO (LeiosFetchClientContext IO Int, StrictTVar IO [Acquired])
+newContextHolding ::
+  IOLike.IOLike m => m () -> m (LeiosFetchClientContext m Int, StrictTVar m [Acquired])
 newContextHolding = let (point, _eb, _txs) = fixture in newContextAt point
 
 -- | 'newContextHolding', fetching the endorser block at this point instead.
 newContextAt ::
-  LeiosPoint -> IO () -> IO (LeiosFetchClientContext IO Int, StrictTVar IO [Acquired])
+  IOLike.IOLike m => LeiosPoint -> m () -> m (LeiosFetchClientContext m Int, StrictTVar m [Acquired])
 newContextAt point release = newContextGated point (pure release)
 
 -- | 'newContextAt', each of whose body writes is not done until what this
 -- gives at that write returns.
 newContextGated ::
-  LeiosPoint -> IO (IO ()) -> IO (LeiosFetchClientContext IO Int, StrictTVar IO [Acquired])
+  IOLike.IOLike m =>
+  LeiosPoint -> m (m ()) -> m (LeiosFetchClientContext m Int, StrictTVar m [Acquired])
 newContextGated point gate = do
   let MkLeiosPoint slot ebHash = point
   db <- newLeiosDBInMemory
@@ -348,7 +371,7 @@ test_acquisitions = do
 
 -- | The context, but with a mempool that holds these transactions, validated
 -- under the least major protocol version.
-withMempool :: [LeiosTx] -> LeiosFetchClientContext IO Int -> LeiosFetchClientContext IO Int
+withMempool :: Applicative m => [LeiosTx] -> LeiosFetchClientContext m Int -> LeiosFetchClientContext m Int
 withMempool held ctx =
   ctx
     { lfcMempoolTxs = \hashes -> pure (MkLeiosMempoolTxs (Map.restrictKeys inMempool hashes) minBound)
@@ -789,6 +812,38 @@ test_wrongOfferedSize = do
     Right () -> assertFailure "the client kept a peer that misreported the body's size"
   awaitNotes notes 1 >>= (@?= [AcquiredBody point])
 
+-- | F10: the offer 'recordLeiosCertOffer' records for a CertRB whose
+-- predecessor announced the endorser block at this size: body and closure,
+-- with the ledger's bounds attached.
+certRbOffer :: BytesSize -> PeerOffer
+certRbOffer declared =
+  MkPeerOffer{poEbBounds = SJust maxBound, poOffered = OfferedBodyAndClosure declared}
+
+-- | F10: the 'fixture''s body, offered by a CertRB whose predecessor declared
+-- the size this gives of the body's own, is requested from the peer through
+-- one decision pass, and the peer serves the right bytes. The client should
+-- keep the peer. At a030e37fe any wrong declaration makes the client
+-- disconnect the peer once it has taken the body.
+--
+-- This checks only the disconnect, not the bytes charged: the offer here is
+-- built by hand, so a fix inside 'recordLeiosCertOffer' cannot reach it. The
+-- node-level F10 test of the charge covers that through the real path.
+test_certRbDeclaredSize :: (BytesSize -> BytesSize) -> Assertion
+test_certRbDeclaredSize declare = do
+  let (point, eb, _txs) = fixture
+      size = encodeEndorserBlockSize eb
+  (ctx, notes) <- newContext
+  assigned <- assignRequests ctx (Map.singleton peer (Map.singleton point (certRbOffer (declare size))))
+  req <- case toList (Map.findWithDefault Seq.empty peer assigned) of
+    [LeiosBlockRequest r] -> pure r
+    rs -> assertFailure $ "expected one body request, got " <> show (length rs)
+  result <- try $ processLeiosBlock ctx peer req (serialiseEndorserBlock eb)
+  awaitNotes notes 1 >>= (@?= [AcquiredBody point])
+  assertEqual
+    "why the client disconnected the peer serving the right body, if it did"
+    Nothing
+    (either (\(exn :: ExnLeiosFetchInvalidReply) -> Just (show exn)) (const Nothing) result)
+
 test_bodyTooBig :: Assertion
 test_bodyTooBig = do
   let (point, eb, _txs) = fixture
@@ -918,6 +973,55 @@ test_replyAfterSettle = do
   processLeiosBlock ctx otherPeer req (serialiseEndorserBlock eb)
   awaitArrivals blockArrivals traces 2
     >>= (@?= [(peer, point, fetchArrivalGood size), (otherPeer, point, fetchArrivalExtra size)])
+
+-- | F1: a peer's reply settles the 'fixture''s body, whose transactions the
+-- mempool holds, so the settle emits the body's and the closure's
+-- acquisitions; the settling thread is cancelled right after it emitted them.
+-- Then another peer's reply with the same body arrives. The client should
+-- emit each acquisition once, and the point should hold the body. At a030e37fe
+-- the cancel rolls the point back to holding no body, so the second reply is
+-- written and both are acquired again.
+test_cancelledDuringSettle :: Assertion
+test_cancelledDuringSettle = do
+  let (point, _eb, _txs) = fixture
+      (notes, cancelled, held) = runSimOrThrow cancelThenSettleAgain
+  assertBool "the cancel did not interrupt the settling thread" cancelled
+  assertEqual
+    "the acquisitions emitted, and whether the point held the body after the cancel"
+    ([AcquiredBody point, AcquiredClosure point], True)
+    (notes, held)
+
+-- | F1: the run of 'test_cancelledDuringSettle', in IOSim, whose scheduler
+-- puts a thread that commits a transaction behind the threads it woke, and
+-- behind the other runnable ones. The settling thread emits the body's
+-- acquisition, which wakes the test thread; the test thread's own read
+-- commits, which puts it behind the settling thread; the settling thread
+-- emits the closure's acquisition, which puts it behind the test thread. So
+-- the test thread cancels the settling thread while it is still inside the
+-- 'modifyMVar' body that emitted both. (Waiting for the first emission alone
+-- is not enough: the waiting thread's own commit lets the settle finish.)
+-- The acquisitions, oldest first, whether the settling thread ended by the
+-- cancel, and whether the point held the body after it.
+cancelThenSettleAgain :: IOSim s ([Acquired], Bool, Bool)
+cancelThenSettleAgain = do
+  let (point, eb, txs) = fixture
+      req = MkLeiosBlockRequest point (encodeEndorserBlockSize eb) maxBound
+  (ctx0, notes) <- newContext
+  let ctx = withMempool txs ctx0
+  settling <- async (processLeiosBlock ctx peer req (serialiseEndorserBlock eb))
+  atomically $ readTVar notes >>= check . (AcquiredBody point `elem`)
+  cancel settling
+  cancelled <- isLeft <$> waitCatch settling
+  held <- holdsBody point <$> readMVar (lfcOutstanding ctx)
+  processLeiosBlock ctx otherPeer req (serialiseEndorserBlock eb)
+  ns <- reverse <$> readTVarIO notes
+  pure (ns, cancelled, held)
+
+-- | F1: whether the point holds its body.
+holdsBody :: LeiosPoint -> LeiosOutstanding peer -> Bool
+holdsBody point outstanding = case Map.lookup point (ebState outstanding) of
+  Just (MkEbState _onset BodyAcquired{}) -> True
+  _ -> False
 
 -- | Two peers reply with the 'fixture''s transactions before either write
 -- settles.
