@@ -7,6 +7,7 @@
 module Test.Consensus.Leios.LeiosFetch.Client (tests) where
 
 import Control.Concurrent.Class.MonadSTM.Strict
+import Control.Monad (when)
 import Control.Monad.Class.MonadAsync (withAsync)
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time (..), getMonotonicTime)
 import Control.Monad.Class.MonadTimer.SI (threadDelay)
@@ -34,7 +35,7 @@ import Ouroboros.Network.Driver.Simple
   )
 import Ouroboros.Network.Util.ShowProxy (ShowProxy (..))
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
 
 tests :: TestTree
 tests =
@@ -51,6 +52,11 @@ tests =
         $ let run = runSimOrThrow (runClient 10 (const 10) stopWhileTwoOutstanding)
            in (sentRequests run, handled run, sentDone run)
                 @?= ([(Time 0, 1), (Time 0, 2)], [], [Time 20])
+    , testGroup
+        "Repro F3 stop priority"
+        [ test_stopAtFullDepth
+        , test_stopAfterDequeue
+        ]
     ]
  where
   sendSecondLater queue stop = do
@@ -67,6 +73,50 @@ tests =
     atomically $ writeTVar queue [1, 2]
     threadDelay 5
     atomically $ writeTVar stop True
+
+-- | F3: stopping at full depth drains both replies without handling either or
+-- sending the third request.
+test_stopAtFullDepth :: TestTree
+test_stopAtFullDepth = testCase "stop takes priority at full depth" $ do
+  let run = runSimOrThrow (runClient 2 (const 10) script)
+  assertEqual
+    "request sends, handled replies, and MsgDone times"
+    ([(Time 0, 1), (Time 0, 2)], [], [Time 20])
+    (sentRequests run, handled run, sentDone run)
+ where
+  script queue stop = do
+    atomically $ writeTVar queue [1, 2, 3]
+    threadDelay 5
+    atomically $ writeTVar stop True
+
+-- | F3: below full depth, a stop after dequeuing the second job takes priority
+-- over sending it while the first reply is still outstanding.
+test_stopAfterDequeue :: TestTree
+test_stopAfterDequeue = testCase "stop takes priority after dequeue below full depth" $ do
+  let run = runSimOrThrow (runClientWithDequeueStop (Just 2) 2 (const 10) script)
+  assertEqual "request sends after stop at time 1" [(Time 0, 1)] (sentRequests run)
+ where
+  script queue _stop = do
+    atomically $ writeTVar queue [1]
+    threadDelay 1
+    atomically $ modifyTVar queue (<> [2])
+
+-- | F3: run a hook after each sender effect, before interpreting its next peer
+-- action, so the test can stop the client between dequeue and send.
+afterSenderEffect ::
+  IOSim s () ->
+  Peer (LeiosFetch N N N) AsClient (Pipelined n c) st (IOSim s) a ->
+  Peer (LeiosFetch N N N) AsClient (Pipelined n c) st (IOSim s) a
+afterSenderEffect after = \case
+  Effect step -> Effect $ do
+    next <- step
+    after
+    pure (afterSenderEffect after next)
+  Collect fallback k -> Collect (fmap (afterSenderEffect after) fallback) (afterSenderEffect after . k)
+  YieldPipelined agency msg recv k -> YieldPipelined agency msg recv (afterSenderEffect after k)
+  Yield agency msg k -> Yield agency msg (afterSenderEffect after k)
+  Await agency k -> Await agency (\msg -> afterSenderEffect after (k msg))
+  Done agency x -> Done agency x
 
 -- | What the protocol carries in these tests: the number of a request, which
 -- its reply echoes.
@@ -93,9 +143,20 @@ runClient ::
   (Int -> DiffTime) ->
   (StrictTVar (IOSim s) [Int] -> StrictTVar (IOSim s) Bool -> IOSim s ()) ->
   IOSim s Run
-runClient depth delayFor script = do
+runClient = runClientWithDequeueStop Nothing
+
+-- | F3: optionally stop immediately after the sender commits a particular
+-- dequeue, using a separate STM transaction for the stop signal.
+runClientWithDequeueStop ::
+  Maybe Int ->
+  Int ->
+  (Int -> DiffTime) ->
+  (StrictTVar (IOSim s) [Int] -> StrictTVar (IOSim s) Bool -> IOSim s ()) ->
+  IOSim s Run
+runClientWithDequeueStop stopAfterDequeue depth delayFor script = do
   queue <- newTVarIO []
   stop <- newTVarIO False
+  dequeued <- newTVarIO False
   handledVar <- newTVarIO []
   events <- newTVarIO []
   let tracer = mkTracer $ \(role, event) -> do
@@ -109,14 +170,24 @@ runClient depth delayFor script = do
       awaitJob =
         readTVar queue >>= \case
           [] -> retry
-          i : is -> job i <$ writeTVar queue is
+          i : is -> do
+            writeTVar queue is
+            when (stopAfterDequeue == Just i) $ writeTVar dequeued True
+            pure (job i)
+      stopIfDequeued = atomically $ do
+        shouldStop <- readTVar dequeued
+        when shouldStop $ writeTVar stop True
+      client = leiosFetchClientPeerPipelined depth awaitStop awaitJob
+      instrumentedClient = case stopAfterDequeue of
+        Nothing -> client
+        Just _ -> afterSenderEffect stopIfDequeued client
   _ <-
     withAsync (script queue stop) $ \_ ->
       runConnectedPeersPipelined
         (createConnectedBufferedChannels 100)
         tracer
         codecLeiosFetchId
-        (toLeiosFetchClientPeerPipelined (leiosFetchClientPeerPipelined depth awaitStop awaitJob))
+        (toLeiosFetchClientPeerPipelined instrumentedClient)
         (server delayFor)
   traced <- reverse <$> readTVarIO events
   replies <- reverse <$> readTVarIO handledVar
