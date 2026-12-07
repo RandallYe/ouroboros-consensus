@@ -158,7 +158,7 @@ import Ouroboros.Consensus.Network.LeiosNotify
 import qualified Ouroboros.Consensus.Network.NodeToNode as NTN
 import Ouroboros.Consensus.NodeKernel (NodeKernel (..), leiosDeadlinePrunerInterval)
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
-import Ouroboros.Consensus.Storage.LeiosDB (newLeiosDBInMemory)
+import Ouroboros.Consensus.Storage.LeiosDB (LeiosDbHandle (..), newLeiosDBInMemory)
 import Ouroboros.Consensus.Storage.LeiosDB.API
   ( LeiosDbWriter (..)
   , Promise (..)
@@ -234,6 +234,26 @@ tests =
                   , relayedFetchedAt fetchedPoint
                   )
               )
+    , testGroup
+        "Repro F10 CertRB declared size"
+        [ testCase
+            "the node keeps a peer that serves the right body for a CertRB whose announcement declared size zero, and acquires the closure"
+            $ runSimFinishing (nodeTakesCertRbDeclaring 0)
+              >>= (@?= ([AcquiredBody fetchedPoint, AcquiredClosure fetchedPoint], Nothing))
+        , testCase
+            "the node keeps a peer that serves the right body for a CertRB whose announcement declared one byte more, and acquires the closure"
+            $ runSimFinishing (nodeTakesCertRbDeclaring (encodeEndorserBlockSize fetchedEb + 1))
+              >>= (@?= ([AcquiredBody fetchedPoint, AcquiredClosure fetchedPoint], Nothing))
+        , testCase "the node charges the body offer of a CertRB whose announcement declared size zero at least the body's size" $
+            runSimFinishing (nodeChargesCertRb 0) >>= \charges ->
+              assertBool
+                ("the bytes charged per peer, once the body is requested: " <> show charges)
+                (not (null charges) && all (>= encodeEndorserBlockSize fetchedEb) charges)
+        , testCase
+            "control: the node fetches the body and closure of a CertRB whose announcement declared the right size, and keeps the peer"
+            $ runSimFinishing (nodeTakesCertRbDeclaring (encodeEndorserBlockSize fetchedEb))
+              >>= (@?= ([AcquiredBody fetchedPoint, AcquiredClosure fetchedPoint], Nothing))
+        ]
     , testCase "the node takes a peer that jumps over a certifying header as offering what it certifies" $
         runSimFinishing nodeRecordsJumperOffers >>= (@?= [True, True])
     , testCase "the node fetches what a certifying header certifies from a peer that jumps over it" $
@@ -311,6 +331,17 @@ tests =
     , testProperty
         "the node relays an announcement, and offers at its point, to a listener that connects before the node stops relaying it, and nothing to one that connects after, whatever the listener's immutable tip and clock"
         prop_listenerReach
+    , testGroup
+        "Repro F2 uncertified EB after promotion"
+        [ testCase
+            "the node's server serves an endorser block it holds after the promoted slot passes it uncertified"
+            $ runSimFinishing nodeServesAfterPromotion
+              >>= (@?= ([ReplyBlock (serialiseEndorserBlock heldEb), ReplyTxs [heldTx 0]], ServerEnded))
+        , testCase
+            "the node serves an endorser block it offered a peer after the chain grows past it uncertified"
+            $ runSimFinishing nodeServesOfferAfterPromotion
+              >>= (@?= (relayedFetchedAt fetchedPoint, [ReplyBlock (serialiseEndorserBlock fetchedEb)], ServerEnded))
+        ]
     , testCase "the node runs LeiosFetch from NodeToNodeV_16 on, and not before" $
         forM_ [minBound .. maxBound] $ \ntnVersion -> do
           let runs = ntnVersion >= NodeToNodeV_16
@@ -492,6 +523,61 @@ nodeFetchesRolledForward = withNode $ \node -> do
     acquired <- replicateM 2 $ acquiredOf <$> atomically next
     relays <- relayedBy listener 3
     pure (acquired, relays)
+
+-- | F10: 'announcingFetched', but declaring 'fetchedEb' at this size. Its hash,
+-- and so the certificate of 'certifying' it, is the same.
+declaringFetched :: BytesSize -> LeiosTestBlock
+declaringFetched size = setAnnouncement (endorserBlockHash fetchedEb) size (firstLeiosBlock 0)
+
+-- | F10: a peer that says nothing over LeiosNotify, rolls forward
+-- 'declaringFetched' and the header that certifies it, and serves 'fetchedEb'
+-- with this LeiosFetch server. The only offer the node records is the one
+-- 'recordLeiosCertOffer' derives from the CertRB.
+certRbPeer ::
+  BytesSize -> (Channel (IOSim s) ByteString -> IOSim s ()) -> EnvPeer (IOSim s)
+certRbPeer size server =
+  EnvPeer
+    { epChainSyncServer =
+        scriptedChainSyncServer $
+          SendRollForward . ltbHeader <$> [declaringFetched size, certifying (declaringFetched size)]
+    , epLeiosNotifyServer = \_chan -> atomically retry
+    , epLeiosNotifyClient = Nothing
+    , epLeiosFetchServer = server
+    , epLeiosFetchClient = Nothing
+    }
+
+-- | F10: the node against 'certRbPeer' declaring this size and serving
+-- 'fetchedEb'. What the node emits as acquired by 'relayHorizon', and why its
+-- LeiosFetch client failed, if it did by then. At a030e37fe any size but the
+-- body's own makes the client take the body and then fail with
+-- 'ExnLeiosBlockWrongSize', so the closure is never fetched.
+nodeTakesCertRbDeclaring :: BytesSize -> IOSim s ([Acquired], Maybe String)
+nodeTakesCertRbDeclaring size = withNode $ \node -> do
+  next <- subscribeLeiosAcquisitions (nodeLeiosAcquisitions node)
+  withNodeVsEnvConnection node (PeerAddr 1) (certRbPeer size (servingFetched node)) $ \conn -> do
+    client <-
+      maybe (throwIO $ userError "the node does not run a LeiosFetch client") pure $
+        Map.lookup leiosFetchMiniProtocolNum (connNodeInitiators conn)
+    threadDelay relayHorizon
+    let drain acquired =
+          atomically ((Just . acquiredOf <$> next) `orElse` pure Nothing)
+            >>= maybe (pure (reverse acquired)) (drain . (: acquired))
+    acquired <- drain []
+    failure <- atomically $ (either (Just . show) (const Nothing) <$> client) `orElse` pure Nothing
+    pure (acquired, failure)
+
+-- | F10: the node against 'certRbPeer' declaring this size, whose LeiosFetch
+-- server never replies. The bytes charged to each peer once the node has
+-- requested the body. At a030e37fe a declared zero charges zero.
+nodeChargesCertRb :: BytesSize -> IOSim s [BytesSize]
+nodeChargesCertRb size = withNode $ \node ->
+  withNodeVsEnvConnection node (PeerAddr 1) (certRbPeer size (silentLeiosFetchServer node)) $ \_conn ->
+    let poll = do
+          outstanding <- readOutstanding node
+          if Map.member fetchedPoint (requestedEbPeers outstanding)
+            then pure (Map.elems (requestedBytesSizePerPeer outstanding))
+            else threadDelay 0.1 >> poll
+     in poll
 
 -- | Two peers serve the chain of 'announcingFetched' and 'certifyingFetched' to
 -- a node that jumps one slot at a time. The first to connect leads the jumps,
@@ -949,6 +1035,59 @@ nodeAnnouncesToLateListener = withNode $ \node -> do
           , MsgLeiosBlockTxsOffer fetchedPoint
           ]
       relayedBy heardByListener 3
+
+-- | F2: a holder announces 'fetchedEb' in 'announcingFetched', offers it, and
+-- serves it, and the node acquires it, uncertified, and relays the
+-- announcement and its offers to a listener connected before. Then the node
+-- adds twelve blocks from 'announcingFetched' that certify nothing, which
+-- makes the first two immutable and advances its LeiosDB's promoted slot past
+-- 'fetchedPoint' with nothing copied. Only then does the listener request the
+-- body it was offered, well before the ChainDB's next garbage collection.
+-- What the listener heard, the replies it got, and how the node's server on
+-- its connection ended. The node should serve the body it offered. At
+-- a030e37fe the read misses the volatile row, and the server disconnects the
+-- listener with 'ExnLeiosUnknownBlockRequested'.
+nodeServesOfferAfterPromotion :: IOSim s ([Relayed], [Reply], ServerOutcome)
+nodeServesOfferAfterPromotion = do
+  inner <- newLeiosDBInMemory
+  promotedTo <- newTVarIO (SlotNo 0)
+  -- Notes the slot each promotion advances to: a signal that a fix that keeps
+  -- the body readable does not remove.
+  let spy =
+        inner
+          { leiosDbPromoteToImmutable = \slot points -> do
+              leiosDbPromoteToImmutable inner slot points
+              atomically $ modifyTVar promotedTo (max slot)
+          }
+  withNodeOver spy $ \node -> do
+    next <- subscribeLeiosAcquisitions (nodeLeiosAcquisitions node)
+    heard <- newListener node
+    gate <- newEmptyTMVarIO
+    repliesVar <- newTVarIO []
+    notifications <- newTQueueIO
+    atomically $ mapM_ (writeTQueue notifications) (announcingAndOffering fetchedEb announcingFetched)
+    let listener =
+          (listening node heard)
+            { epLeiosFetchClient =
+                Just $
+                  runEnvClient node $
+                    Effect $
+                      requestingClient [RequestBlock fetchedPoint] repliesVar <$ atomically (readTMVar gate)
+            }
+    withNodeVsEnvConnection node (PeerAddr 2) listener $ \listenerConn ->
+      withNodeVsEnvConnection node (PeerAddr 1) (holdingFetched node notifications) $ \_holderConn -> do
+        awaitAcquired next (AcquiredClosure fetchedPoint)
+        atomically $ readTVar (lsRelayed heard) >>= check . (>= 3) . length
+        relayed <- readTVarIO (lsRelayed heard)
+        -- Let the slots of the chain's blocks pass, so none is from the future.
+        threadDelay 20
+        addBlocks node (take 12 (iterate successorLeiosBlock announcingFetched))
+        atomically $ readTVar promotedTo >>= check . (> pointSlotNo fetchedPoint)
+        atomically $ putTMVar gate ()
+        server <- nodeLeiosFetchServer listenerConn
+        outcome <- atomically server <&> either (ServerFailed . show) (const ServerEnded)
+        replies <- reverse <$> readTVarIO repliesVar
+        pure (relayed, replies, outcome)
 
 -- | The peer announces 'fetchedEb' and offers its body, and once the node has
 -- requested the body, which the peer never sends, offers it again. Why the
@@ -1567,8 +1706,15 @@ type EnvClient s =
 -- | Run the node's server, with 'heldEb' in its LeiosDB, against a peer that
 -- runs this client.
 nodeServerAgainst :: EnvClient s -> IOSim s ServerOutcome
-nodeServerAgainst client = withNode $ \node -> do
+nodeServerAgainst = nodeServerAgainstAfter (\_node -> pure ())
+
+-- | 'nodeServerAgainst', running this on the node once 'heldEb' is in its
+-- LeiosDB, before the peer connects.
+nodeServerAgainstAfter ::
+  (NodeUnderTest (IOSim s) -> IOSim s ()) -> EnvClient s -> IOSim s ServerOutcome
+nodeServerAgainstAfter prepare client = withNode $ \node -> do
   holdHeldEb node
+  prepare node
   let envPeer =
         EnvPeer
           { epChainSyncServer = quietChainSyncServer
@@ -1645,6 +1791,22 @@ expectedAnswers = go []
      where
       ascending = List.nub (List.sort offsets)
       missing = [offset | offset <- ascending, point /= heldPoint || offset `notElem` heldOffsets]
+
+-- | F2: the node's LeiosDB advances its promoted slot past 'heldPoint' with
+-- nothing copied, as 'copyToImmutableDB' does for blocks that certify nothing,
+-- while the volatile row of 'heldEb' is still there. Then a peer requests its
+-- body and a transaction. The replies, in order, and how the server ended. The
+-- node should serve both. At a030e37fe the read misses the volatile row and
+-- the server disconnects the peer with 'ExnLeiosUnknownBlockRequested'.
+nodeServesAfterPromotion :: IOSim s ([Reply], ServerOutcome)
+nodeServesAfterPromotion = do
+  repliesVar <- newTVarIO []
+  outcome <-
+    nodeServerAgainstAfter
+      (\node -> leiosDbPromoteToImmutable (getLeiosDB (nodeKernel node)) (succ (pointSlotNo heldPoint)) [])
+      (requestingClient [RequestBlock heldPoint, RequestTxs heldPoint [0]] repliesVar)
+  replies <- readTVarIO repliesVar
+  pure (reverse replies, outcome)
 
 -- | The node's replies to these requests, in order, and how its server ended.
 nodeAnswers :: [Request] -> IOSim s ([Reply], ServerOutcome)
