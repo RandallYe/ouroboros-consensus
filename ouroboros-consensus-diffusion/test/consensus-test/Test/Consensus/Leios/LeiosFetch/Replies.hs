@@ -29,13 +29,13 @@ import Control.Concurrent.Class.MonadSTM.Strict
 import Control.Exception (try)
 import Control.Concurrent (threadDelay)
 import Control.Monad (forM_, forever)
-import Control.Monad.Class.MonadAsync (async, cancel, link, wait, waitCatch, withAsync)
-import Control.Monad.IOSim (IOSim, runSimOrThrow)
+import Control.Monad.Class.MonadAsync (async, cancel, link, wait, withAsync)
+import Control.Monad.Class.MonadTest (MonadTest (..))
+import Control.Monad.IOSim (IOSim, exploreSimTrace, traceResult)
 import Control.Tracer (mkTracer, nullTracer)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy.Char8 as BSL8
 import qualified Data.ByteString.Short as SBS
-import Data.Either (isLeft)
 import Data.Foldable (toList)
 import qualified Data.IntMap.NonEmpty as NEIntMap
 import qualified Data.IntSet.NonEmpty as NEIntSet
@@ -145,6 +145,7 @@ import System.Random (mkStdGen)
 import qualified System.Timeout as Timeout
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, assertFailure, testCase, (@?=))
+import Test.Tasty.QuickCheck (Property, counterexample, once, testProperty, (===))
 import Test.Util.Orphans.IOLike ()
 
 tests :: TestTree
@@ -220,9 +221,9 @@ tests =
         test_replyAfterSettle
     , testGroup
         "Repro F1 cancelled settle"
-        [ testCase
+        [ testProperty
             "the client emits a body's and its closure's acquisitions once, though the settle that emitted them was cancelled and another peer's reply arrives after"
-            test_cancelledDuringSettle
+            prop_cancelledDuringSettle
         ]
     , testCase
         "of two replies with a closure's transactions whose writes overlap, the client counts the bytes as needed only for the one that settles first"
@@ -976,33 +977,30 @@ test_replyAfterSettle = do
 
 -- | F1: a peer's reply settles the 'fixture''s body, whose transactions the
 -- mempool holds, so the settle emits the body's and the closure's
--- acquisitions; the settling thread is cancelled right after it emitted them.
--- Then another peer's reply with the same body arrives. The client should
--- emit each acquisition once, and the point should hold the body. At a030e37fe
--- the cancel rolls the point back to holding no body, so the second reply is
--- written and both are acquired again.
-test_cancelledDuringSettle :: Assertion
-test_cancelledDuringSettle = do
-  let (point, _eb, _txs) = fixture
-      (notes, cancelled, held) = runSimOrThrow cancelThenSettleAgain
-  assertBool "the cancel did not interrupt the settling thread" cancelled
-  assertEqual
-    "the acquisitions emitted, and whether the point held the body after the cancel"
-    ([AcquiredBody point, AcquiredClosure point], True)
-    (notes, held)
+-- acquisitions; the settling thread is cancelled once it emitted them. Then
+-- another peer's reply with the same body arrives. The client should emit each
+-- acquisition once, and the point should hold the body.
+--
+-- IOSimPOR runs this under every schedule it finds by reordering racing steps.
+-- A cancel races with each step of the settling thread, so one schedule
+-- delivers it right after the emission, before the state recording it is
+-- installed, unless the settle masks it there. At a030e37fe such a cancel rolls
+-- the point back to holding no body, so the second reply is written and both
+-- are acquired again.
+prop_cancelledDuringSettle :: Property
+prop_cancelledDuringSettle =
+  once $ exploreSimTrace id (exploreRaces *> cancelThenSettleAgain) $ \_ trace ->
+    case traceResult False trace of
+      Left exn -> counterexample (show exn) False
+      Right (notes, held) ->
+        counterexample "the acquisitions emitted, and whether the point held the body after the cancel" $
+          (notes, held) === ([AcquiredBody point, AcquiredClosure point], True)
+ where
+  (point, _eb, _txs) = fixture
 
--- | F1: the run of 'test_cancelledDuringSettle', in IOSim, whose scheduler
--- puts a thread that commits a transaction behind the threads it woke, and
--- behind the other runnable ones. The settling thread emits the body's
--- acquisition, which wakes the test thread; the test thread's own read
--- commits, which puts it behind the settling thread; the settling thread
--- emits the closure's acquisition, which puts it behind the test thread. So
--- the test thread cancels the settling thread while it is still inside the
--- 'modifyMVar' body that emitted both. (Waiting for the first emission alone
--- is not enough: the waiting thread's own commit lets the settle finish.)
--- The acquisitions, oldest first, whether the settling thread ended by the
--- cancel, and whether the point held the body after it.
-cancelThenSettleAgain :: IOSim s ([Acquired], Bool, Bool)
+-- | F1: the run of 'prop_cancelledDuringSettle': the acquisitions, oldest first,
+-- and whether the point held the body after the cancel.
+cancelThenSettleAgain :: IOSim s ([Acquired], Bool)
 cancelThenSettleAgain = do
   let (point, eb, txs) = fixture
       req = MkLeiosBlockRequest point (encodeEndorserBlockSize eb) maxBound
@@ -1010,12 +1008,12 @@ cancelThenSettleAgain = do
   let ctx = withMempool txs ctx0
   settling <- async (processLeiosBlock ctx peer req (serialiseEndorserBlock eb))
   atomically $ readTVar notes >>= check . (AcquiredBody point `elem`)
+  -- Waits until the settling thread has ended.
   cancel settling
-  cancelled <- isLeft <$> waitCatch settling
   held <- holdsBody point <$> readMVar (lfcOutstanding ctx)
   processLeiosBlock ctx otherPeer req (serialiseEndorserBlock eb)
   ns <- reverse <$> readTVarIO notes
-  pure (ns, cancelled, held)
+  pure (ns, held)
 
 -- | F1: whether the point holds its body.
 holdsBody :: LeiosPoint -> LeiosOutstanding peer -> Bool

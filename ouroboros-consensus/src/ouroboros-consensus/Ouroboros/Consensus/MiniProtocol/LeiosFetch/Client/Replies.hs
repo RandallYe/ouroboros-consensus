@@ -131,6 +131,7 @@ import Ouroboros.Consensus.Util.IOLike
   , atomically
   , evaluate
   , modifyMVar
+  , modifyMVarMasked
   , readTVar
   , retry
   , throwIO
@@ -398,6 +399,14 @@ data BodyDisposition
 -- that. Had the LeiosDB dropped a write first, a settle would emit an
 -- acquisition of a point whose writes were dropped, as 'LeiosAcquisition'
 -- allows.
+--
+-- The acquisitions are emitted in one transaction, with asynchronous
+-- exceptions masked until the state recording them is installed, so that the
+-- emission and the install happen together or not at all. Were the client
+-- cancelled in between, the old state would come back, and a later reply would
+-- emit the same acquisitions again. Emitting after the install instead would
+-- lose them for good on such a cancellation, since later replies would find
+-- the body acquired.
 settleBody ::
   IOLike m =>
   LeiosFetchClientContext m peer ->
@@ -408,7 +417,7 @@ settleBody ::
   Set TxOffset ->
   m ()
 settleBody ctx peer point eb heldOffs = do
-  traces <- modifyMVar lfcOutstanding $ \outstanding ->
+  traces <- modifyMVarMasked lfcOutstanding $ \outstanding ->
     case Map.lookup point (ebState outstanding) of
       Nothing -> pure (outstanding, \_now -> [arrived fetchArrivalEvicted])
       Just (MkEbState _onset BodyAcquired{}) -> pure (outstanding, \_now -> [arrived fetchArrivalExtra])
@@ -416,9 +425,9 @@ settleBody ctx peer point eb heldOffs = do
         let
           jobPool =
             newLeiosJobPool lfcStaticEnv (refs `IntMap.withoutKeys` toIntSet heldOffs)
-        atomically $ lfcNotify $ AcquiredEb point (encodeEndorserBlockSize eb)
-        when (Jobs.nullJobPool jobPool) $
-          atomically $
+        atomically $ do
+          lfcNotify $ AcquiredEb point (encodeEndorserBlockSize eb)
+          when (Jobs.nullJobPool jobPool) $
             lfcNotify $
               AcquiredEbTxs point
         pure
@@ -569,7 +578,8 @@ acquireForgedEb ctx elId forged = do
       [ MkLandedTx off txHash size (TxValidated (forgedEbTxsProtVer forged))
       | (off, (txHash, size)) <- zip [0 ..] refs
       ]
-  (onset, acquired) <- modifyMVar lfcOutstanding $ \outstanding -> do
+  -- Masked, as in 'settleBody'.
+  (onset, acquired) <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
     let (outstanding', acquired) = holdForgedEb elId ebHash (encodeEndorserBlockSize eb) outstanding
     atomically $ mapM_ lfcNotify acquired
     pure
@@ -699,7 +709,9 @@ processLeiosBlockTxs ctx peer req@(MkLeiosBlockTxsRequest point jobs) txs = do
 -- emit 'AcquiredEbTxs' if no job of the point remains, and trace the reply's
 -- arrival, as classified when it arrived.
 --
--- See 'settleBody' on the LeiosDB's GC overtaking the fetch state's pruning.
+-- See 'settleBody' on the LeiosDB's GC overtaking the fetch state's pruning,
+-- and on why the emission is masked together with the install of the state
+-- recording it.
 settleTxs ::
   (Ord peer, IOLike m) =>
   LeiosFetchClientContext m peer ->
@@ -709,7 +721,7 @@ settleTxs ::
   FetchArrivalBytes ->
   m ()
 settleTxs ctx peer req@(MkLeiosBlockTxsRequest point _jobs) arrival = do
-  traces <- modifyMVar lfcOutstanding $ \outstanding -> do
+  traces <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
     let outstanding' = completeTxRequest peer req outstanding
     case (Map.lookup point (ebState outstanding), Map.lookup point (ebState outstanding')) of
       -- This reply's write completed the closure.
