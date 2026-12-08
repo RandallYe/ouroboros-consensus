@@ -126,18 +126,19 @@ import Ouroboros.Consensus.Util.IOLike
   , StrictMVar
   , StrictTVar
   , atomically
+  , diffTime
   , evaluate
   , getMonotonicTime
-  , diffTime
   , modifyMVar
+  , modifyMVarMasked
   , modifyTVar
-  , readTVarIO
-  , uncheckedNewTVarM
   , readTVar
+  , readTVarIO
   , retry
   , throwIO
   , throwSTM
   , tryPutMVar
+  , uncheckedNewTVarM
   , writeTVar
   )
 import Ouroboros.Consensus.Util.SparseBitmap (SparseBitmapError)
@@ -419,7 +420,11 @@ settleBody ::
   Set TxOffset ->
   m ()
 settleBody mark ctx peer point eb heldOffs = do
-  traces <- modifyMVar lfcOutstanding $ \outstanding -> mark "settleLocked" >>
+  -- Mask notification and state installation together: cancellation must not
+  -- restore the old state after an acquisition was emitted, or a later reply
+  -- could emit the acquisition again.
+  traces <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
+    mark "settleLocked"
     case Map.lookup point (ebState outstanding) of
       Nothing -> pure (outstanding, \_now -> [arrived fetchArrivalEvicted])
       Just (MkEbState _onset BodyAcquired{}) -> pure (outstanding, \_now -> [arrived fetchArrivalExtra])
@@ -606,7 +611,8 @@ acquireForgedEb ctx elId forged = do
       | (off, (txHash, size)) <- zip [0 ..] refs
       ]
   mark "txsLanded"
-  (onset, acquired) <- modifyMVar lfcOutstanding $ \outstanding -> do
+  -- Mask notification and state installation together, as in 'settleBody'.
+  (onset, acquired) <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
     mark "locked"
     let (outstanding', acquired) = holdForgedEb elId ebHash (encodeEndorserBlockSize eb) outstanding
     atomically $ mapM_ lfcNotify acquired
@@ -736,7 +742,8 @@ settleTxs ::
   FetchArrivalBytes ->
   m ()
 settleTxs ctx peer req@(MkLeiosBlockTxsRequest point _jobs) arrival = do
-  traces <- modifyMVar lfcOutstanding $ \outstanding -> do
+  -- Mask notification and state installation together, as in 'settleBody'.
+  traces <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
     let outstanding' = completeTxRequest peer req outstanding
     case (Map.lookup point (ebState outstanding), Map.lookup point (ebState outstanding')) of
       -- This reply's write completed the closure.
