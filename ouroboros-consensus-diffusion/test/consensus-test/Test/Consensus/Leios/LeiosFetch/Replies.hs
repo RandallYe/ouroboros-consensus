@@ -38,6 +38,7 @@ import qualified Data.ByteString.Lazy.Char8 as BSL8
 import qualified Data.ByteString.Short as SBS
 import Data.Foldable (toList)
 import qualified Data.IntMap.NonEmpty as NEIntMap
+import qualified Data.IntSet as IntSet
 import qualified Data.IntSet.NonEmpty as NEIntSet
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -113,7 +114,7 @@ import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Decision
   , pruneOutstandingToImmTip
   , recordReferencedPoint
   )
-import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Jobs (nullJobPool)
+import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Jobs (LeiosJob (..), nullJobPool)
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Trace
   ( FetchArrivalBytes
   , TraceLeiosFetchClientEvent (..)
@@ -135,7 +136,7 @@ import Ouroboros.Consensus.Storage.LeiosDB.API
   ( LeiosDbWriter (..)
   , Promise (..)
   )
-import Ouroboros.Consensus.Util.IOLike (modifyMVar, modifyMVar_, readMVar, takeMVar)
+import Ouroboros.Consensus.Util.IOLike (modifyMVar, modifyMVar_, putMVar, readMVar, takeMVar)
 import qualified Ouroboros.Consensus.Util.IOLike as IOLike
 import Ouroboros.Consensus.Util.NormalForm.StrictMVar (uncheckedNewEmptyMVar, uncheckedNewMVar)
 import Ouroboros.Consensus.Util.NormalForm.StrictTVar (uncheckedNewTVarM)
@@ -175,8 +176,8 @@ tests =
         , testCase "the client skips a queued body request whose point lost its focus" $
             test_staleBody Refocused
         , testCase
-            "the client skips a body request it holds at full depth whose point was pruned meanwhile"
-            test_staleBodyAtFullDepth
+            "the client skips a body request it took off the queue, with another request outstanding, whose point was pruned before it was sent"
+            test_staleBodyAfterTaken
         , testCase "control: the client sends queued body requests in order when none is stale" $
             test_freshBodySent
         ]
@@ -233,6 +234,9 @@ tests =
         [ testCase
             "the client skips a queued transaction batch whose job another peer's reply completed"
             test_completedBatchStillQueued
+        , testCase
+            "the client sends a queued transaction batch trimmed to the jobs still pending, once another peer's reply completed the others"
+            test_partlyCompletedBatchStillQueued
         ]
     , testCase "the client counts transactions for a point pruned meanwhile as evicted" $
         test_txsForPrunedPoint
@@ -477,27 +481,19 @@ type ReplyServer =
 silentServer :: ReplyServer
 silentServer = Await ReflClientAgency $ \_ -> Effect (forever (threadDelay 1000000))
 
--- | F5: a server that replies to the first request with this body once the
--- action returns, and then never replies again.
-replyOnceAfter :: IO () -> Serialised EndorserBlock -> ReplyServer
-replyOnceAfter release body = Await ReflClientAgency $ \case
-  MsgLeiosBlockRequest _point ->
-    Effect $ release >> pure (Yield ReflServerAgency (MsgLeiosBlock body) silentServer)
-  MsgLeiosBlockTxsRequest _point _bitmaps -> Effect (forever (threadDelay 1000000))
-  MsgDone -> Done ReflNobodyAgency ()
-
--- | F5 and F8b: run, as the node does, the pipelined client (at depth 1) that
--- sends this peer's queued requests, against this server; and give the action
--- what waits for the client's next request on the wire. No peer
+-- | F5 and F8b: run, as the node does, the pipelined client (at this depth)
+-- that sends this peer's queued requests, against this server; and give the
+-- action what waits for the client's next request on the wire. No peer
 -- unregistration runs, so the per-peer charges stay inspectable.
 withRequestDriver ::
+  Int ->
   LeiosFetchClientContext IO Int ->
   Int ->
   IOLike.StrictTVar IO (Seq.Seq LeiosFetchRequest) ->
   ReplyServer ->
   (IO SentRequest -> IO a) ->
   IO a
-withRequestDriver ctx p queue server observe = do
+withRequestDriver depth ctx p queue server observe = do
   seen <- newTQueueIO
   let record = atomically . writeTQueue seen
       tracer = mkTracer $ \case
@@ -509,7 +505,7 @@ withRequestDriver ctx p queue server observe = do
       client =
         toLeiosFetchClientPeerPipelined $
           -- never told to stop
-          leiosFetchClientPeerPipelined 1 (() <$ retry) (nextLeiosFetchJob ctx p queue)
+          leiosFetchClientPeerPipelined depth (() <$ retry) (nextLeiosFetchJob ctx p queue)
       nextSent =
         Timeout.timeout 5000000 (atomically (readTQueue seen))
           >>= maybe (assertFailure "timed out waiting for the client to send a request") pure
@@ -521,7 +517,7 @@ withRequestDriver ctx p queue server observe = do
 -- no reply ever arriving.
 firstRequest ::
   LeiosFetchClientContext IO Int -> Int -> IOLike.StrictTVar IO (Seq.Seq LeiosFetchRequest) -> IO SentRequest
-firstRequest ctx p queue = withRequestDriver ctx p queue silentServer id
+firstRequest ctx p queue = withRequestDriver 1 ctx p queue silentServer id
 
 -- | F5: how a queued body request goes stale before the client sends it.
 data Staleness
@@ -553,36 +549,35 @@ test_staleBody staleness = do
   assertEqual "the first request sent, and the bytes still charged to the peer" (SentBody fresh, Just size) (sent, charged)
 
 -- | F5: as 'test_staleBody' for a pruned point, but the stale request is
--- already off the queue, held by the client at full depth (1) behind a request
--- for a third point (slot 8), when the prune lands; then that request's reply
--- arrives. The client should next send the fresh request, with only its bytes
--- charged. At a030e37fe it sends the stale one it holds.
-test_staleBodyAtFullDepth :: Assertion
-test_staleBodyAtFullDepth = do
+-- already off the queue when the prune lands, taken by the client (at depth 2)
+-- while its request for a third point (slot 8) is outstanding. The test holds
+-- the lock the client checks a request under, so that the prune lands after
+-- the client took the request and before it checked it. The client should
+-- next send the fresh request, with the bytes of the third and the fresh one
+-- charged. At a030e37fe it sends the stale one it took.
+test_staleBodyAfterTaken :: Assertion
+test_staleBodyAfterTaken = do
   let (old, eb, _txs) = fixture
       fresh = old{pointSlotNo = SlotNo 7}
       third = old{pointSlotNo = SlotNo 8}
       size = encodeEndorserBlockSize eb
   (ctx, _notes) <- newContext
   requests <- assignBodies ctx peer size [old, fresh, third]
-  let inOrder = [r | point <- [third, old, fresh], r <- toList requests, requestedBody r == Just point]
-  map requestedBody inOrder @?= map Just [third, old, fresh]
-  queue <- uncheckedNewTVarM (Seq.fromList inOrder)
-  released <- newEmptyTMVarIO
-  let server = replyOnceAfter (atomically (readTMVar released)) (serialiseEndorserBlock eb)
-  withRequestDriver ctx peer queue server $ \nextSent -> do
+  let inOrder point = [r | r <- toList requests, requestedBody r == Just point]
+  map requestedBody (inOrder third <> inOrder old <> inOrder fresh) @?= map Just [third, old, fresh]
+  queue <- uncheckedNewTVarM (Seq.fromList (inOrder third))
+  withRequestDriver 2 ctx peer queue silentServer $ \nextSent -> do
     nextSent >>= (@?= SentBody third)
-    -- At a030e37fe the client takes the stale request off the queue and holds
-    -- it. A client that takes no job at full depth (the F3 fix) leaves it
-    -- queued, so after this wait the test checks the queued case instead.
-    _ <- Timeout.timeout 1000000 (atomically $ IOLike.readTVar queue >>= check . (== 1) . Seq.length)
-    modifyMVar_ (lfcOutstanding ctx) $ pure . pruneOutstandingToImmTip (SlotNo 6)
-    atomically $ putTMVar released ()
+    outstanding <- takeMVar (lfcOutstanding ctx)
+    atomically $ IOLike.writeTVar queue (Seq.fromList (inOrder old <> inOrder fresh))
+    -- The client took the stale request, and waits for the lock to check it.
+    atomically $ IOLike.readTVar queue >>= check . (== 1) . Seq.length
+    putMVar (lfcOutstanding ctx) (pruneOutstandingToImmTip (SlotNo 6) outstanding)
     sent <- nextSent
     charged <- Map.lookup peer . requestedBytesSizePerPeer <$> readMVar (lfcOutstanding ctx)
     assertEqual
-      "the request sent after the reply, and the bytes still charged to the peer"
-      (SentBody fresh, Just size)
+      "the request sent after the third, and the bytes still charged to the peer"
+      (SentBody fresh, Just (2 * size))
       (sent, charged)
 
 -- | F5 control: with nothing stale, the client sends the queued requests in
@@ -642,6 +637,79 @@ test_completedBatchStillQueued = do
     "B's first request sent, the bytes still charged to B, and B's jobs still in flight"
     (SentBody fresh, Just size, Nothing)
     (sent, Map.lookup otherPeer (requestedBytesSizePerPeer after), Map.lookup otherPeer (requestedJobsPerPeer after))
+
+-- | F5 and F8b: as 'test_completedBatchStillQueued', but of an endorser block
+-- of three transactions, the third too big to share a job with the first two,
+-- so B's batch holds two jobs; and A's reply completes only the first job. B's
+-- client should send the batch trimmed to the second job's offset, with only
+-- that job's bytes still charged to B and only that job in flight; and once its
+-- reply arrives, B should be charged nothing and have nothing in flight.
+test_partlyCompletedBatchStillQueued :: Assertion
+test_partlyCompletedBatchStillQueued = do
+  let txs@(tx0 :| rest) =
+        MkLeiosTx (BS8.pack "tx zero")
+          :| [MkLeiosTx (BS8.pack "tx one"), MkLeiosTx (BS8.replicate (64 * 1024) 'x')]
+      eb = endorserBlockFromTxBytes (fmap leiosTxBytes txs)
+      point = MkLeiosPoint (SlotNo 5) (endorserBlockHash eb)
+      closureOffer = Map.singleton point (MkPeerOffer SNothing OfferedClosure)
+  (ctx, notes) <- newContextAt point (pure ())
+  processLeiosBlock
+    ctx
+    peer
+    (MkLeiosBlockRequest point (encodeEndorserBlockSize eb) maxBound)
+    (serialiseEndorserBlock eb)
+  awaitNotes notes 1 >>= (@?= [AcquiredBody point])
+  assigned <- assignRequests ctx (Map.fromList [(peer, closureOffer), (otherPeer, closureOffer)])
+  (bBatch, bJobs) <- case toList (Map.findWithDefault Seq.empty otherPeer assigned) of
+    [r@(LeiosBlockTxsRequest (MkLeiosBlockTxsRequest _ jobs))] -> pure (r, jobs)
+    _ -> assertFailure "peer B was not assigned exactly one batch"
+  let withOffsets offs =
+        [ (i, job) | (i, job@(MkLeiosJob o _ _)) <- toList (NEIntMap.toList bJobs), o == IntSet.fromList offs
+        ]
+  ((doneId, doneJob), (pendingId, MkLeiosJob _ pendingBytes _)) <- case (withOffsets [0, 1], withOffsets [2]) of
+    ([done], [pending]) | NEIntMap.size bJobs == 2 -> pure (done, pending)
+    _ ->
+      assertFailure $
+        "peer B's batch is not one job of the first two transactions and one of the third: " <> show bJobs
+  queue <- uncheckedNewTVarM (Seq.singleton bBatch)
+  processLeiosBlockTxs
+    ctx
+    peer
+    (MkLeiosBlockTxsRequest point (NEIntMap.singleton doneId doneJob))
+    (V.fromList (tx0 : take 1 rest))
+  released <- newEmptyTMVarIO
+  let server = replyTxsOnceAfter (atomically (readTMVar released)) (V.fromList (drop 1 rest))
+  withRequestDriver 1 ctx otherPeer queue server $ \nextSent -> do
+    sent <- nextSent
+    trimmed <- readMVar (lfcOutstanding ctx)
+    assertEqual
+      "B's request sent, the bytes still charged to B, and B's jobs still in flight"
+      ( SentTxs point [2]
+      , Just pendingBytes
+      , Just (Map.singleton point (NEIntSet.singleton pendingId))
+      )
+      ( sent
+      , Map.lookup otherPeer (requestedBytesSizePerPeer trimmed)
+      , Map.lookup otherPeer (requestedJobsPerPeer trimmed)
+      )
+    atomically $ putTMVar released ()
+    awaitNotes notes 2 >>= (@?= [AcquiredBody point, AcquiredClosure point])
+    answered <- readMVar (lfcOutstanding ctx)
+    assertEqual
+      "the bytes still charged to B, and B's jobs still in flight, once B's reply arrived"
+      (Nothing, Nothing)
+      ( Map.lookup otherPeer (requestedBytesSizePerPeer answered)
+      , Map.lookup otherPeer (requestedJobsPerPeer answered)
+      )
+
+-- | F8b: a server that replies to the first request, for transactions, with
+-- these once the action returns, and then never replies again.
+replyTxsOnceAfter :: IO () -> V.Vector LeiosTx -> ReplyServer
+replyTxsOnceAfter release txs = Await ReflClientAgency $ \case
+  MsgLeiosBlockRequest _point -> Effect (forever (threadDelay 1000000))
+  MsgLeiosBlockTxsRequest _point _bitmaps ->
+    Effect $ release >> pure (Yield ReflServerAgency (MsgLeiosBlockTxs txs) silentServer)
+  MsgDone -> Done ReflNobodyAgency ()
 
 -- | An endorser block that misstates the sizes of its first two transactions,
 -- by amounts that cancel out, so that their job's count and total size check

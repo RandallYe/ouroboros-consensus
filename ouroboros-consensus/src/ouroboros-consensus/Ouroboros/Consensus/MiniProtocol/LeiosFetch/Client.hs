@@ -54,6 +54,12 @@ data SomeLeiosFetchJob point eb tx m
     MkSomeLeiosFetchJob
       (Message (LeiosFetch point eb tx) StIdle (StBusy st'))
       (Message (LeiosFetch point eb tx) (StBusy st') StIdle -> m ())
+  | -- | A job settled only once the client is about to send it: the job this
+    -- gives then is sent, and none if it gives none. The client runs it after
+    -- taking it, with room in the pipe, right before its last check of the stop
+    -- signal; it should not block for long, since the client does not see the
+    -- stop signal meanwhile.
+    MkDeferredLeiosFetchJob (m (Maybe (SomeLeiosFetchJob point eb tx m)))
 
 type LeiosFetchClientPeerPipelined point eb tx m a =
   PeerPipelined (LeiosFetch point eb tx) AsClient StIdle m a
@@ -149,6 +155,8 @@ leiosFetchClientPeerPipelined depth awaitStop awaitJob =
     Nat n ->
     SomeLeiosFetchJob point eb tx m ->
     Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a
+  send stop arrived !n (MkDeferredLeiosFetchJob settle) =
+    Effect $ settle <&> maybe (go1 stop arrived n) (send stop arrived n)
   send stop arrived !n (MkSomeLeiosFetchJob req k) =
     Effect $
       atomically ((Just <$> awaitStop) `orElse` pure Nothing) <&> \case

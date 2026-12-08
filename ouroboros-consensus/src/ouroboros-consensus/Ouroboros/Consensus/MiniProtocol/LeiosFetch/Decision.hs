@@ -529,7 +529,9 @@ trackCertifiedEb point outstanding
 -- Whatever it was fetching stops being asked for, unless another election is
 -- also fetching it. Nothing else about that endorser block is disturbed: we
 -- keep the body if we acquired it, and we still take whatever was already
--- requested for it, since those bytes are paid for either way.
+-- sent for it, since those bytes are paid for either way. A request for its
+-- body that a client has not sent yet is dropped when it would be sent
+-- ('Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client.Replies.nextLeiosFetchJob').
 --
 -- NOTE One election, one certified endorser block --- which holds only while
 -- enough of the committee's weight is honest, since two valid certificates for
@@ -777,9 +779,12 @@ defaultLeiosFetchStaticEnv maxPerBigLedgerPeer =
 --
 -- NOTE that which txs a point still lacks was settled when its body's write
 -- landed, so a job is requested even if the node has come to hold its txs
--- elsewhere since. (TODO the LeiosFetch client could check again just before
--- it sends the request? That would need the txs' hashes, retained in memory or
--- read from disk.)
+-- elsewhere since. The LeiosFetch client drops a job that is no longer pending
+-- at its point just before it would send it
+-- ('Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client.Replies.nextLeiosFetchJob').
+-- (TODO it could also check there whether the node holds the job's txs
+-- elsewhere? That would need the txs' hashes, retained in memory or read from
+-- disk.)
 leiosFetchLogicIteration ::
   Ord peer =>
   LeiosFetchStaticEnv ->

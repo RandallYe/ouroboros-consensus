@@ -101,6 +101,7 @@ import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Decision
   , completeTxRequest
   , ebStateOnset
   , holdForgedEb
+  , isFocusedPoint
   , newLeiosJobPool
   , refundEbRequest
   , refundTxRequest
@@ -135,7 +136,6 @@ import Ouroboros.Consensus.Util.IOLike
   , readTVar
   , retry
   , throwIO
-  , throwSTM
   , tryPutMVar
   , writeTVar
   )
@@ -242,6 +242,14 @@ awaitTerminate controlMessageSTM =
 
 -- | The next request the decision logic assigned to this peer, with what to do
 -- with its reply. Blocks until there is one.
+--
+-- The request leaves the queue at once, but what of it to send is settled only
+-- once the client is about to send it ('MkDeferredLeiosFetchJob'): by then its
+-- point may have been pruned or lost its focus, or another peer's reply may
+-- have completed some of its jobs ('dropUnwanted'). What is dropped is refunded
+-- under the lock, as a reply refunds what it answers, so a request is refunded
+-- exactly once: when it is dropped, when its reply arrives, or, if neither
+-- happens because the client ends first, when the peer unregisters.
 nextLeiosFetchJob ::
   forall peer m.
   (Ord peer, IOLike m) =>
@@ -255,9 +263,18 @@ nextLeiosFetchJob ctx peer reqsVar =
   readTVar reqsVar >>= \case
     Seq.Empty -> retry
     req Seq.:<| reqs -> do
-      job <- toJob req
-      job <$ writeTVar reqsVar reqs
+      writeTVar reqsVar reqs
+      pure $ MkDeferredLeiosFetchJob $ do
+        (wanted, freed) <- modifyMVar lfcOutstanding $ \outstanding ->
+          pure $ case dropUnwanted peer req outstanding of
+            Nothing -> (outstanding, (Just req, False))
+            Just (refunded, wanted) -> (refunded, (wanted, True))
+        -- Some budget was freed.
+        when freed $ void $ tryPutMVar lfcReady ()
+        traverse toJob wanted
  where
+  MkLeiosFetchClientContext{lfcOutstanding, lfcReady} = ctx
+
   -- Replies are processed right on the pipelined peer's collector thread:
   -- everything they touch is thread-safe.
   toJob = \case
@@ -271,14 +288,54 @@ nextLeiosFetchJob ctx peer reqsVar =
       -- covered jobs' offsets.
       let mayOffsets = NEIntSet.nonEmptySet (foldMap (\(Jobs.MkLeiosJob offs _ _) -> offs) jobs)
        in case mayOffsets of
-            Nothing -> throwSTM (ExnLeiosBlockTxsRequestEmpty p)
+            Nothing -> throwIO (ExnLeiosBlockTxsRequestEmpty p)
             Just offsets -> case runExcept (txsBitmapFromTxIndices maxTxsPerEndorserBlock offsets) of
-              Left err -> throwSTM (ExnLeiosBlockTxsRequestBitmap p err)
+              Left err -> throwIO (ExnLeiosBlockTxsRequestBitmap p err)
               Right txsBitmap ->
                 pure $
                   MkSomeLeiosFetchJob
                     (MsgLeiosBlockTxsRequest p txsBitmap)
                     (\(MsgLeiosBlockTxs txs) -> processLeiosBlockTxs ctx peer req txs)
+
+-- | 'Nothing' if all of this request of the peer's is still wanted. Otherwise
+-- the state with what is no longer wanted refunded, and what remains to send,
+-- if anything.
+--
+-- A body request is no longer wanted once its point is not focused: a
+-- certificate moved its election's focus elsewhere, or the point was pruned,
+-- which drops the focus of the elections it prunes. A tx request keeps only its
+-- jobs still pending in its point's job pool, since another peer's reply may
+-- have completed the others, and 'processLeiosBlockTxs' would ingest only the
+-- pending ones anyway; a tx request left with no job is not sent at all. Like a
+-- body already held, a pending job is kept even if its point lost its focus.
+--
+-- The refunds are those of the replies, gated as those are on the peer still
+-- being tracked, so neither the peer's unregistering nor a reply refunds them
+-- again.
+dropUnwanted ::
+  Ord peer =>
+  peer ->
+  LeiosFetchRequest ->
+  LeiosOutstanding peer ->
+  Maybe (LeiosOutstanding peer, Maybe LeiosFetchRequest)
+dropUnwanted peer req outstanding = case req of
+  LeiosBlockRequest MkLeiosBlockRequest{lbrPoint, lbrOfferedSize}
+    | isFocusedPoint lbrPoint outstanding -> Nothing
+    | otherwise -> Just (refundEbRequest peer lbrPoint lbrOfferedSize outstanding, Nothing)
+  LeiosBlockTxsRequest (MkLeiosBlockTxsRequest point jobs) -> do
+    let pending = case Map.lookup point (ebState outstanding) of
+          Just (MkEbState _onset (BodyAcquired jobPool)) ->
+            Jobs.restrictToPending (NEIntMap.toMap jobs) jobPool
+          -- Pruned meanwhile, as in 'processLeiosBlockTxs'.
+          _ -> IntMap.empty
+    done <- NEIntMap.nonEmptyMap (NEIntMap.toMap jobs `IntMap.difference` pending)
+    -- The done jobs are no longer in the job pool, so completing them only
+    -- takes them out of the peer's in-flight set.
+    pure
+      ( refundTxRequest peer (jobsBytesSize (NEIntMap.toMap done)) $
+          completeTxRequest peer (MkLeiosBlockTxsRequest point done) outstanding
+      , LeiosBlockTxsRequest . MkLeiosBlockTxsRequest point <$> NEIntMap.nonEmptyMap pending
+      )
 
 -- | Take in an endorser block that arrived in reply to this request.
 --
