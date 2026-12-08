@@ -17,7 +17,7 @@ module Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client
   , toLeiosFetchClientPeerPipelined
   ) where
 
-import Control.Monad.Class.MonadSTM (MonadSTM (STM, atomically, orElse))
+import Control.Monad.Class.MonadSTM (MonadSTM (STM, atomically, orElse), check)
 import Data.Functor ((<&>))
 import GHC.Generics (Generic)
 import Network.TypedProtocol.Codec (PeerRole (..), StateTokenI)
@@ -40,7 +40,9 @@ import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Type
   )
 import Ouroboros.Consensus.Util.NormalForm.StrictTVar
   ( StrictTVar
+  , modifyTVar
   , newTVarIO
+  , readTVar
   , readTVarIO
   , writeTVar
   )
@@ -72,7 +74,13 @@ data WhetherDraining = AlreadyDraining | NotYetDraining
 -- stop, it ignores the replies that arrive afterwards, but one already being
 -- handled is not interrupted. Then it sends 'MsgDone'.
 --
--- If it could both stop and send a job, it stops.
+-- If it could both stop and send a job, it stops. It never waits for the peer
+-- where it would not see the stop signal: at @depth@ it takes no job, and waits
+-- for the stop signal or for a reply that has already been handled; and it
+-- checks the stop signal again right before it sends a job it has taken. A job taken but
+-- not sent is dropped, so whoever assigned it must release it otherwise, as the
+-- node does when the peer unregisters
+-- ('Ouroboros.Consensus.MiniProtocol.LeiosFetch.Kernel.withLeiosFetchPeer').
 leiosFetchClientPeerPipelined ::
   forall m point eb tx a.
   MonadSTM m =>
@@ -86,75 +94,118 @@ leiosFetchClientPeerPipelined ::
 leiosFetchClientPeerPipelined depth awaitStop awaitJob =
   Effect $ do
     stop <- newTVarIO NotYetDraining
-    pure $ go1 stop Zero
+    arrived <- newTVarIO 0
+    pure $ go1 stop arrived Zero
  where
   next :: m (Either a (SomeLeiosFetchJob point eb tx m))
   next = atomically $ (Left <$> awaitStop) `orElse` (Right <$> awaitJob)
 
   go1 ::
     StrictTVar m WhetherDraining ->
+    StrictTVar m Int ->
     Nat n ->
     Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a
-  go1 stop !n = case n of
-    Zero -> Effect $ next <&> go2 stop Zero
-    -- Collecting a reply only takes what the receiver has already handled, so
-    -- each one ready is collected before blocking for what to do next.
-    Succ m -> Collect (Just $ Effect $ next <&> go2 stop n) (\MkC -> go1 stop m)
+  go1 stop arrived !n = case n of
+    Zero -> Effect $ next <&> go2 stop arrived n
+    Succ m
+      -- Collecting a reply only takes what the receiver has already handled, so
+      -- each one ready is collected before blocking for what to do next.
+      | natToInt n < depth ->
+          Collect (Just $ Effect $ next <&> go2 stop arrived n) (collected arrived $ go1 stop arrived m)
+      -- At the limit, wait for a reply rather than adding to the pipe. Sending
+      -- anyway is what an unbounded client does, and a server that bounds what
+      -- it will accept outstanding would drop the connection over it.
+      --
+      -- 'Collect' would not see the stop signal while it blocks, so it waits
+      -- here until a reply has been handled, and then blocks only ephemerally.
+      | otherwise ->
+          Effect $
+            atomically ((Left <$> awaitStop) `orElse` (Right <$> awaitHandled arrived)) <&> \case
+              Left x -> drain stop x n
+              Right () -> Collect Nothing (collected arrived $ go1 stop arrived m)
 
   go2 ::
     StrictTVar m WhetherDraining ->
+    StrictTVar m Int ->
     Nat n ->
     Either a (SomeLeiosFetchJob point eb tx m) ->
     Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a
-  go2 stop !n = \case
-    Left x -> Effect $ do
-      atomically $ writeTVar stop AlreadyDraining
-      pure $ drainThePipe x n
+  go2 stop arrived !n = \case
+    Left x -> drain stop x n
+    -- Below the limit, since 'go1' takes no job at it.
     Right job ->
       case n of
-        Zero -> send stop n job
-        Succ m
-          -- At the limit, wait for a response rather than adding to the pipe.
-          -- Sending anyway is what an unbounded client does, and a server that
-          -- bounds what it will accept outstanding would drop the connection
-          -- over it.
-          | natToInt n >= depth -> Collect Nothing (\MkC -> send stop m job)
-          | otherwise ->
-              Collect
-                (Just $ send stop n job)
-                (\MkC -> send stop m job)
+        Zero -> send stop arrived n job
+        Succ m ->
+          Collect
+            (Just $ send stop arrived n job)
+            (collected arrived $ send stop arrived m job)
 
+  -- Checks the stop signal last, right before the request goes out, so that a
+  -- job taken before the client was told to stop is not sent after.
   send ::
     StrictTVar m WhetherDraining ->
+    StrictTVar m Int ->
     Nat n ->
     SomeLeiosFetchJob point eb tx m ->
     Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a
-  send stop !n (MkSomeLeiosFetchJob req k) =
-    YieldPipelined
-      ReflClientAgency
-      req
-      (receiver stop k)
-      (go1 stop $ Succ n)
+  send stop arrived !n (MkSomeLeiosFetchJob req k) =
+    Effect $
+      atomically ((Just <$> awaitStop) `orElse` pure Nothing) <&> \case
+        Just x -> drain stop x n
+        Nothing ->
+          YieldPipelined
+            ReflClientAgency
+            req
+            (receiver stop arrived k)
+            (go1 stop arrived $ Succ n)
+
+  -- Ignore the replies still outstanding, then send 'MsgDone'.
+  drain ::
+    StrictTVar m WhetherDraining ->
+    a ->
+    Nat n ->
+    Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a
+  drain stop x n = Effect $ do
+    atomically $ writeTVar stop AlreadyDraining
+    pure $ drainThePipe x n
+
+  -- Blocks until the receiver has handled a reply not collected yet.
+  awaitHandled :: StrictTVar m Int -> STM m ()
+  awaitHandled arrived = readTVar arrived >>= check . (> 0)
+
+  -- Decrement the count of handled replies not collected yet, then continue
+  -- with @k@.
+  collected ::
+    StrictTVar m Int ->
+    Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a ->
+    C ->
+    Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a
+  collected arrived k MkC = Effect $ k <$ atomically (modifyTVar arrived (subtract 1))
 
   receiver ::
     StateTokenI (StBusy st') =>
     StrictTVar m WhetherDraining ->
+    StrictTVar m Int ->
     (Message (LeiosFetch point eb tx) (StBusy st') StIdle -> m ()) ->
     Receiver (LeiosFetch point eb tx) AsClient (StBusy st') StIdle m C
-  receiver stop k =
+  receiver stop arrived k =
     ReceiverAwait ReflServerAgency $ \msg -> case msg of
-      MsgLeiosBlock{} -> handler stop k msg
-      MsgLeiosBlockTxs{} -> handler stop k msg
+      MsgLeiosBlock{} -> handler stop arrived k msg
+      MsgLeiosBlockTxs{} -> handler stop arrived k msg
 
   handler ::
     StrictTVar m WhetherDraining ->
+    StrictTVar m Int ->
     (msg -> m ()) ->
     msg ->
     Receiver (LeiosFetch point eb tx) AsClient StIdle StIdle m C
-  handler stop k x = ReceiverEffect $ do
+  handler stop arrived k x = ReceiverEffect $ do
     readTVarIO stop >>= \case
       AlreadyDraining -> pure ()
       NotYetDraining -> k x
+    -- Counted once handled, so that collecting it does not block.
+    atomically $ modifyTVar arrived (+ 1)
     pure $ ReceiverDone MkC
 
   drainThePipe :: a -> Nat n -> Peer (LeiosFetch point eb tx) AsClient (Pipelined n C) StIdle m a

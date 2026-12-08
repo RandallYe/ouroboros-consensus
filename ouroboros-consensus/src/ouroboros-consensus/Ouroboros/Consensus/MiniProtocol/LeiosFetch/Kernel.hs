@@ -244,8 +244,10 @@ newLeiosFetchKernel chainDB leiosDb prng mkContext = do
 --
 -- There is no reference count: the first of the peer's mini-protocols to end
 -- unregisters it, and cancels what it had in flight, so that other peers are
--- asked instead. Any of its mini-protocols still running keep their state, but
--- the decision loop no longer assigns them anything.
+-- asked instead. That includes what was assigned to it but never sent, such as
+-- a request its LeiosFetch client had taken when it was told to stop. Any of
+-- its mini-protocols still running keep their state, but the decision loop no
+-- longer assigns them anything.
 --
 -- A connection's mini-protocols find its registration by @peer@, so
 -- connections whose mini-protocols run at the same time must have different
